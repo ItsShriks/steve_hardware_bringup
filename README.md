@@ -144,7 +144,41 @@ active or the scanner field is red — see `steve_manipulation/safety_stop.py`.
 
 ---
 
-## Remote PC (RViz etc. over Wi-Fi)
+## Remote PC (RViz, WBC, web GUI — Ethernet or Wi-Fi)
+
+**Set a laptop up once** with the workspace script (Ubuntu 22.04 + Humble, NetworkManager):
+
+```bash
+./scripts/steve_laptop_setup.sh                   # options: <wired interface>, --dds-only, --no-keep-awake
+```
+
+It does everything in this section: the wired connection `steve-robot`, the Fast DDS profile, `~/.ros/steve_dds.sh`
+in `~/.bashrc`, and keeps the laptop awake with the lid closed. Details and the manual way below.
+
+### Ethernet (preferred for WBC runs)
+
+Over Wi-Fi, gaps stop the WBC ("odom stale"); over the cable `/odom` arrives at a steady 100 Hz. The robot's wired
+port (`192.168.60.90`) runs a DHCP server, so the laptop gets `192.168.60.x`.
+
+* **The cable must never become the default route.** The robot does not route to the internet or the university
+  network: if the laptop's internet traffic goes into the cable, everything else (SSH tunnels, `git`, the web GUI on
+  another computer) hangs as soon as the cable is plugged in. `steve_laptop_setup.sh` sets `ipv4.never-default` on
+  `steve-robot`; for an existing wired profile (e.g. `netplan-enp2s0`) do it by hand:
+
+  ```bash
+  nmcli connection modify <wired profile> ipv4.never-default yes ipv4.ignore-auto-dns yes
+  ip route    # with the cable in: the only "default" line is on the Wi-Fi device
+  ```
+
+* **No link** (`ip link` shows `NO-CARRIER`, NetworkManager `unavailable`): nothing is answering at the other end —
+  robot PC off or rebooting (check whether `10.7.4.213` answers), wrong port on the robot, or the cable.
+* **Wi-Fi vs. Ethernet is picked per terminal:** `~/.ros/steve_dds.sh` uses the Ethernet profile
+  (`~/.ros/fastdds_steve_eth.xml`, generated from the Wi-Fi one with `192.168.60.90`) when the laptop has a
+  `192.168.60.x` address, else Wi-Fi. A program keeps the link it started with: after plugging the cable in, open a new
+  terminal (or `ros2 daemon stop`) and **restart long-running nodes** such as `web_gui` (its first line says
+  `link ethernet`).
+
+### Fast DDS over Wi-Fi
 
 Multicast discovery is blocked on the lab Wi-Fi, and its access points drop fragmented UDP
 packets — so a PC saw no topics, or small ones (`/odom`) but never `/robot_description` or images.
@@ -155,14 +189,46 @@ packets — so a PC saw no topics, or small ones (`/odom`) but never `/robot_des
   10.7.4.213 (one locator per robot participant) **and to 127.0.0.1** — without it the PC's own
   nodes (a camera driver on the PC, RViz, the WBC) never discover each other, as multicast is off —
   the same 1400 B limit, and a 16 MB shared-memory segment for camera images on the PC.
-  Over Ethernet replace `10.7.4.213` by the robot's wired address.
+  Over Ethernet, `~/.ros/steve_dds.sh` swaps `10.7.4.213` for the robot's wired address by itself (see above).
 
 ```bash
 source /opt/ros/humble/setup.bash && source ~/steve_ros2_ws/install/setup.bash
-export ROS_DOMAIN_ID=69 RMW_IMPLEMENTATION=rmw_fastrtps_cpp FASTRTPS_DEFAULT_PROFILES_FILE=~/.ros/fastdds_steve.xml
+source ~/.ros/steve_dds.sh   # or by hand, Wi-Fi only:
+# export ROS_DOMAIN_ID=69 RMW_IMPLEMENTATION=rmw_fastrtps_cpp FASTRTPS_DEFAULT_PROFILES_FILE=~/.ros/fastdds_steve.xml
 ros2 daemon stop   # the daemon keeps old settings
 rviz2              # RobotModel: topic /robot_description, Fixed Frame odom
 ```
+
+### Keep the laptop awake (lid closed)
+
+A laptop that suspends in the middle of a run drops the WBC and the GUI. `steve_laptop_setup.sh` writes
+`/etc/systemd/logind.conf.d/steve-lid-ignore.conf` (`HandleLidSwitch`, `…ExternalPower`, `…Docked` = `ignore`),
+reloads logind with `sudo systemctl kill -s HUP systemd-logind` (**not** `restart`, which can end the desktop
+session) and turns GNOME's idle suspend off. The screen still blanks. Check:
+
+```bash
+busctl get-property org.freedesktop.login1 /org/freedesktop/login1 org.freedesktop.login1.Manager HandleLidSwitch
+# s "ignore"
+```
+
+Undo: `sudo rm /etc/systemd/logind.conf.d/steve-lid-ignore.conf && sudo systemctl kill -s HUP systemd-logind`.
+A closed laptop runs warmer: keep it on the charger and out of bags.
+
+### A browser page on another computer (web GUI)
+
+The laptop with the robot cable runs the page (e.g. `steve_wbc web_gui` on `localhost:8080`); a second computer —
+also one on the university network (`131.220.x`), which cannot reach the lab's `10.7.4.x` — shows it through an SSH
+tunnel **from** the robot laptop. The second computer needs an SSH server (`sudo apt install openssh-server`):
+
+```bash
+./scripts/steve_gui_remote.sh <user>@<other computer>    # then open http://localhost:8080 THERE
+```
+
+It prints nothing while the tunnel is up, reconnects after Wi-Fi drops, and says so when port 8080 is taken over
+there (pass another port as the 2nd argument). By hand: `ssh -N -R 8080:localhost:8080 <user>@<other computer>`.
+The GUI can stay on its default `--host 127.0.0.1`: only the tunnel's end sees it. (`--host 0.0.0.0` also works
+inside the lab network, but then **anyone** on it can start the robot.) The Wi-Fi only carries the page: if it drops,
+the robot's control over the cable keeps going but the remote STOP button is gone — keep the EM stop in reach.
 
 ## Logs (workspace default)
 
@@ -197,14 +263,15 @@ All hardware drivers are now consolidated in **`steve_essentials`**. This packag
 
 | Component | Value |
 |---|---|
-| Robot IP | `10.7.4.213` |
-| Ethernet Port | `192.168.60.90` |
+| Robot IP | `10.7.4.213` (lab Wi-Fi) |
+| Ethernet Port | `192.168.60.90` (DHCP server: a laptop on the cable gets `192.168.60.x`) |
 | Username | `neobotix` |
 | UR5e controller | `network.ur_robot_ip` in `config/robot_config.yaml` (check: `steve_doctor`) |
 
 **SSH Access:**
 ```bash
-ssh neobotix@10.7.4.213
+ssh neobotix@10.7.4.213      # Wi-Fi
+ssh neobotix@192.168.60.90    # Ethernet cable
 ```
 
 For more details on network setup, see the main [workspace README](../../README.md).
