@@ -48,6 +48,8 @@ detect the layout. Every motion needs a button held the whole time: let go and i
 | **LB + RB** + sticks | move the gripper with the **whole body** (base + arm) | `steve_wbc joy_wbc` |
 | **LB + Y** | arm to `explore` | `steve_manipulation joy_arm` |
 | **LB + B** | arm to `parked` | `steve_manipulation joy_arm` |
+| **LB + RT** | gripper **close** (until it holds an object or is closed) | `steve_manipulation joy_arm` |
+| **LB + LT** | gripper **open** | `steve_manipulation joy_arm` |
 | **Back + Start** for 3 s | restart the bringup | `scripts/joy_bringup_restart` |
 | X (D mode) / A (X mode), base standing still | re-home the wheel steering | Neobotix drivers |
 
@@ -81,7 +83,14 @@ detect the layout. Every motion needs a button held the whole time: let go and i
   holds the arm where it is); press again to continue. No pose motion while RB is held, while the
   EM-stop system reports a stop, or when `/joy` stops arriving. Pressing Y / B while jogging with LB
   hands the arm back to the trajectory controller at once; `joy_arm` re-sends its goal for up to 2.5 s
-  while that switch happens. The move is a direct joint-space motion at 0.2 rad/s (like the web GUI arm
+  while that switch happens.
+- **Gripper** (LB + RT close, LB + LT open): moves only while both are held. Letting go of either stops
+  the fingers where they are; an object already gripped stays held. LB is required, so a trigger brushed
+  by accident never drops an object. It works with RB held as well (whole body) and while jogging with
+  the sticks. Not during an EM / scanner stop or a `/joy` dropout; press fresh after a reconnect.
+  Triggers: buttons 6 / 7 in D mode, analog axes 2 / 5 in X mode (counted as pressed past halfway).
+  Uses the GripperCommand `/gripper_controller/gripper_cmd` (2F-85 URCap bridge; Ability Hand bridge
+  with `arm_tool:=ability_hand`, closed = 1.0). The move is a direct joint-space motion at 0.2 rad/s (like the web GUI arm
   buttons) **without collision checking**: watch the arm. It needs `scaled_joint_trajectory_controller`
   (active after the bringup; a WBC run switches the arm to velocity control).
 - **Bringup restart**: runs in its own screen session `joywatch` (started by the first bringup,

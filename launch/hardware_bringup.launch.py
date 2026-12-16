@@ -159,7 +159,7 @@ def execution_stage(
         launches.append(teleop)
 
         # Joystick arm poses (steve_manipulation joy_arm, if installed): hold LB + Y -> explore,
-        # LB + B -> parked; release = the arm stops
+        # LB + B -> parked, LB + RT / LT -> gripper close / open; release = it stops
         if LaunchConfiguration("joy_arm").perform(context).lower() == "true":
             # never let a missing / not-yet-built joy_arm break the bringup (2026-12-16: an old
             # steve_manipulation without joy_arm aborted the whole launch)
@@ -170,8 +170,10 @@ def execution_stage(
             except PackageNotFoundError:
                 joy_arm_exe = None
             if joy_arm_exe and os.path.exists(joy_arm_exe):
+                # LB + RT / LT close / open the gripper: GripperCommand position of "closed" for the tool
                 launches.append(Node(package="steve_manipulation", executable="joy_arm",
-                                     name="joy_arm", output="screen"))
+                                     name="joy_arm", output="screen",
+                                     parameters=[{"gripper_closed": 1.0 if arm_tool == "ability_hand" else 0.7929}]))
             else:
                 print("\033[33m[hardware_bringup] steve_manipulation joy_arm not installed: no joystick "
                       "arm poses (pull + colcon build --packages-select steve_manipulation)\033[0m")
