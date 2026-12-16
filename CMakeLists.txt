@@ -34,6 +34,7 @@ install(PROGRAMS
   scripts/arm_velocity_watchdog
   scripts/pan_tilt_static_state
   scripts/joy_bringup_restart
+  scripts/install_joywatch_service
   DESTINATION lib/${PROJECT_NAME}
 )
 

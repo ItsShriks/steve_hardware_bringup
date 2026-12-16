@@ -1,0 +1,57 @@
+#!/usr/bin/env bash
+# Install / remove the joystick bringup-restart watcher (Back + Start held 3 s) as the systemd USER
+# service `steve-joywatch`: it starts at boot (needs lingering: `loginctl enable-linger $USER`, already
+# on for neobotix), and systemd restarts it when it dies or is killed. No sudo needed.
+#
+#   scripts/install_joywatch_service            install + start (stops an old `joywatch` screen session)
+#   scripts/install_joywatch_service --remove   stop + remove (the bringup then starts the screen session again)
+#   systemctl --user status steve-joywatch      state;  log: ~/ros_logs/joy_bringup_restart.log
+set -euo pipefail
+
+NAME=steve-joywatch
+UNIT_DIR="$HOME/.config/systemd/user"
+UNIT="$UNIT_DIR/$NAME.service"
+SCRIPT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/joy_bringup_restart"   # src copy: no rebuild needed
+LOG="$HOME/ros_logs/joy_bringup_restart.log"
+
+if [ "${1:-}" = "--remove" ]; then
+  systemctl --user disable --now "$NAME" 2>/dev/null || true
+  rm -f "$UNIT"
+  systemctl --user daemon-reload
+  echo "removed $NAME"
+  exit 0
+fi
+
+[ -x "$SCRIPT" ] || { echo "not found: $SCRIPT" >&2; exit 1; }
+if [ "$(loginctl show-user "$USER" -p Linger --value 2>/dev/null)" != "yes" ]; then
+  echo "WARNING: lingering is off for $USER: the service only runs while $USER is logged in." >&2
+  echo "         Turn it on with: sudo loginctl enable-linger $USER" >&2
+fi
+mkdir -p "$UNIT_DIR" "$(dirname "$LOG")"
+cat > "$UNIT" <<UNIT
+[Unit]
+Description=Steve: restart the hardware bringup with Back + Start (3 s) on the joystick
+
+[Service]
+ExecStart=/usr/bin/python3 -u $SCRIPT
+Restart=always
+RestartSec=2
+# only the watcher itself is stopped / restarted, never the bringup it started
+KillMode=process
+Environment=TERM=xterm
+StandardOutput=append:$LOG
+StandardError=append:$LOG
+
+[Install]
+WantedBy=default.target
+UNIT
+systemctl --user daemon-reload
+systemctl --user enable --now "$NAME"
+# the screen-session watcher started by an earlier bringup is no longer needed
+if screen -list 2>/dev/null | grep -q "\.joywatch[[:space:]]"; then
+  screen -S joywatch -X quit || true
+  echo "stopped the old joywatch screen session"
+fi
+sleep 1
+systemctl --user --no-pager --lines=0 status "$NAME" || true
+echo "installed $NAME ($UNIT), log: $LOG"

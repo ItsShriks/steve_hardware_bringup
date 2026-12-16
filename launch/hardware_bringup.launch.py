@@ -47,6 +47,9 @@ def _start_joy_restart_watcher():
     sessions = subprocess.run(["screen", "-list"], capture_output=True, text=True).stdout
     if ".joywatch\t" in sessions or ".joywatch " in sessions:
         return
+    # a watcher already runs, e.g. the systemd user service steve-joywatch (scripts/install_joywatch_service)
+    if subprocess.run(["pgrep", "-f", "joy_bringup_restart"], capture_output=True).returncode == 0:
+        return
     from ament_index_python.packages import get_package_prefix
     exe = os.path.join(get_package_prefix("steve_hardware_bringup"), "lib", "steve_hardware_bringup",
                        "joy_bringup_restart")
