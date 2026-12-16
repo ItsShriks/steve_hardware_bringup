@@ -36,6 +36,38 @@ tail -f /home/neobotix/ros_logs/bringup.log
 
 ---
 
+## Joystick (Logitech F710)
+
+Works with the X/D switch on the back in either position (X = XInput, D = DirectInput); the nodes
+detect the layout. Every motion needs a button held the whole time: let go and it stops.
+
+| Hold | Does | Node |
+|---|---|---|
+| **RB** + sticks | drive the base (left stick: x / y, right stick: turn) | `neo_teleop2` |
+| **LB + Y** | arm to `explore` | `steve_manipulation joy_arm` |
+| **LB + B** | arm to `parked` | `steve_manipulation joy_arm` |
+| **Back + Start** for 3 s | restart the bringup | `scripts/joy_bringup_restart` |
+| X (D mode) / A (X mode), base standing still | re-home the wheel steering | Neobotix drivers |
+
+- **Arm poses**: the arm moves only while both buttons stay held, and only after the combination
+  was pressed fresh. Releasing either button cancels the motion at once (the trajectory controller
+  holds the arm where it is); press again to continue. No arm motion while RB is held (base and
+  arm never move together from the pad), while the EM-stop system reports a stop, or when `/joy`
+  stops arriving. The move is a direct joint-space motion at 0.2 rad/s (like the web GUI arm
+  buttons) **without collision checking**: watch the arm. It needs `scaled_joint_trajectory_controller`
+  (active after the bringup; a WBC run switches the arm to velocity control).
+- **Bringup restart**: runs in its own screen session `joywatch` (started by the first bringup,
+  it survives the restarts and reads `/dev/input/js0` directly, so it works when the bringup hangs).
+  It sends Ctrl-C to the `bringup` session, waits up to 20 s, closes it if needed and runs
+  `~/ROS_AUTOSTART.sh` again. Ignored while LB or RB is held, once per press, at most every 30 s.
+  Log: `~/ros_logs/joy_bringup_restart.log` (`screen -r joywatch`).
+- **After a reconnect** (receiver unplugged / moved to another USB port, X/D switch flipped) the
+  F710 reports untouched sticks as full scale. `neo_teleop2` treats such a stick as centred until it
+  has been moved once, so you can drive right away (before 2026-12-16 the pad looked dead until a
+  restart). Keep the USB receiver in a fixed port; it fell out during the lift ride on 2026-12-16.
+
+---
+
 ## Manual Launch (Development)
 
 If you need to stop the automatic session and run drivers manually for debugging:
@@ -57,6 +89,9 @@ If you need to stop the automatic session and run drivers manually for debugging
 - `enable_wrist_camera:=true` (default: false) — wrist RealSense on the robot's USB (`wrist_camera.launch.py`); the D435i on the 2F-85 is on the PC's USB instead (steve_wbc `gripper_camera.launch.py`)
 - `enable_joystick:=true` (default: true) — `false` for WBC tests: `neo_teleop2` publishes
   `/cmd_vel` continuously and would override the controller's base commands
+- `joy_arm:=true` (default: true, with the joystick) — LB + Y / LB + B arm poses (`steve_manipulation joy_arm`,
+  skipped when `steve_manipulation` is not installed)
+- `joy_restart:=true` (default: true, with the joystick) — Back + Start 3 s restarts the bringup (screen `joywatch`)
 - `ur_autostart:=true` (default: true) — `ur_autostart` node keeps the arm ready: powers it on and
   releases the brakes (`ur_power_on`, default true; the joints click and may move ~1 mm), starts the
   control script (headless: `resend_robot_program`, else PLAY on External Control) and
@@ -141,6 +176,21 @@ disabled and re-initialised on every field violation; the red protective field m
 motor power in hardware. The motion scripts (`steve_wbc` controllers, `steve_manipulation`
 manipulator) subscribe to `/emergency_stop_state` and stop **base and arm** while an EM stop is
 active or the scanner field is red — see `steve_manipulation/safety_stop.py`.
+
+**Base driver timeouts and recovery** (`config/socket.yaml`, `config/kinematics.yaml`, MODIFIED (Steve)
+in `neo_kinematics_omnidrive2`):
+- `cmd_timeout: 0.3` — no `/cmd_vel` for 0.3 s → the base controller commands zero. Before
+  2026-12-16 it logged "cmd_vel input timeout! Stopping now." but kept the last command.
+- `trajectory_timeout: 0.25` — no wheel command from the base controller for 0.25 s → the wheels
+  stop. 0.1 s stopped the wheels ~3× per second while driving (stop-and-go, 2026-12-16). The
+  warning now prints the gap, the message's delivery latency and the longest control loop: send
+  those lines when it happens again.
+- Drives latched with **no** EM / scanner stop reported ("drive error under voltage" / "failure
+  latched" on all wheels — a motor-power dip the relayboard did not see) are reactivated
+  automatically after `failure_recover_delay` (2 s) when the EM state is clear and the base has
+  been commanded zero for as long; at most `failure_recover_max` (3) times per
+  `failure_recover_window` (60 s), then they stay off ("giving up": check battery, relay and
+  connectors, restart the bringup). Before, only a bringup restart brought the base back.
 
 ---
 

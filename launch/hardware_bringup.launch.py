@@ -37,6 +37,27 @@ except Exception as _e:  # the config must never break the bringup: built-in def
                  "cameras": {"pan_tilt_l515_serial": "", "wrist_d405_serial": ""}}
 
 
+def _start_joy_restart_watcher():
+    """Start scripts/joy_bringup_restart in the detached screen session `joywatch` unless it runs."""
+    import shutil
+    import subprocess
+    if shutil.which("screen") is None:
+        print("[hardware_bringup] screen not installed: no joystick bringup restart")
+        return
+    sessions = subprocess.run(["screen", "-list"], capture_output=True, text=True).stdout
+    if ".joywatch\t" in sessions or ".joywatch " in sessions:
+        return
+    from ament_index_python.packages import get_package_prefix
+    exe = os.path.join(get_package_prefix("steve_hardware_bringup"), "lib", "steve_hardware_bringup",
+                       "joy_bringup_restart")
+    log = os.path.expanduser("~/ros_logs/joy_bringup_restart.log")
+    os.makedirs(os.path.dirname(log), exist_ok=True)
+    subprocess.Popen(["screen", "-dmS", "joywatch", "-L", "-Logfile", log, "python3", exe],
+                     start_new_session=True)
+    print(f"[hardware_bringup] joystick bringup restart watcher started (screen joywatch, log {log}): "
+          "hold Back + Start 3 s")
+
+
 def execution_stage(
     context: LaunchContext,
     robot_namespace,
@@ -132,6 +153,22 @@ def execution_stage(
             launch_arguments={"namespace": robot_namespace}.items(),
         )
         launches.append(teleop)
+
+        # Joystick arm poses (steve_manipulation joy_arm, if installed): hold LB + Y -> explore,
+        # LB + B -> parked; release = the arm stops
+        if LaunchConfiguration("joy_arm").perform(context).lower() == "true":
+            try:
+                get_package_share_directory("steve_manipulation")
+                launches.append(Node(package="steve_manipulation", executable="joy_arm",
+                                     name="joy_arm", output="screen"))
+            except PackageNotFoundError:
+                print("[hardware_bringup] steve_manipulation not installed: no joystick arm poses")
+
+        # Joystick bringup restart (hold Back + Start 3 s): a watcher in its own screen session
+        # `joywatch`, outside this launch, so it survives the restart it triggers and works when
+        # the bringup hangs. Started once; it keeps running across bringup restarts.
+        if LaunchConfiguration("joy_restart").perform(context).lower() == "true":
+            _start_joy_restart_watcher()
 
     # 4. UR5e Arm
     if arm_typ in ["ur5", "ur10", "ur5e", "ur10e"]:
@@ -351,6 +388,19 @@ def generate_launch_description():
         description="Joystick teleop (joy + neo_teleop2) - false for WBC / MoveIt base tests",
     )
 
+    declare_joy_arm_cmd = DeclareLaunchArgument(
+        "joy_arm",
+        default_value="true",
+        description="with enable_joystick: arm to the named poses from the pad (steve_manipulation joy_arm): "
+                    "hold LB + Y -> explore, LB + B -> parked; release = stop; no collision checking",
+    )
+    declare_joy_restart_cmd = DeclareLaunchArgument(
+        "joy_restart",
+        default_value="true",
+        description="with enable_joystick: restart the bringup by holding Back + Start for 3 s "
+                    "(scripts/joy_bringup_restart in screen session joywatch)",
+    )
+
     declare_table_viz_cmd = DeclareLaunchArgument(
         "table_viz",
         default_value="3114_table",   # room 3114's T-table since 2026-11-18 (was lab_table)
@@ -413,6 +463,8 @@ def generate_launch_description():
     ld.add_action(declare_pan_tilt_cmd)
     ld.add_action(declare_wrist_camera_cmd)
     ld.add_action(declare_joystick_cmd)
+    ld.add_action(declare_joy_arm_cmd)
+    ld.add_action(declare_joy_restart_cmd)
     ld.add_action(declare_ur_autostart_cmd)
     ld.add_action(declare_ur_wait_cmd)
     ld.add_action(declare_ur_headless_cmd)
