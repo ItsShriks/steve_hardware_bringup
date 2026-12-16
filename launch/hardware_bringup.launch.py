@@ -104,9 +104,8 @@ def execution_stage(
             "arm_type": arm_typ,
             "include_wrist_camera": enable_cam,
             "include_depth_camera": "false",
-            # the tower is always in the description (an obstacle for TF / RViz / MoveIt / WBC);
-            # enable_pan_tilt only switches its motors + camera
-            "include_pan_tilt": "true",
+            # the pan-tilt tower was taken off the robot (2026-12-16): only with enable_pan_tilt:=true
+            "include_pan_tilt": enable_pt,
             # ability_hand: the Ability Hand + the D415 on its wrist collar beside the palm; camera: the D415
             # mount under the flange; robotiq_2f_85: the gripper links/TF (no gripper ros2_control here: the
             # knuckle angle comes from steve_grasping robotiq_urcap_gripper); none: bare flange
@@ -309,14 +308,6 @@ def execution_stage(
             }.items(),
         )
         launches.append(pan_tilt)
-    else:
-        # motors off: publish the tower joints at their rest angles (complete TF / robot state)
-        launches.append(Node(
-            package="steve_hardware_bringup",
-            executable="pan_tilt_static_state",
-            name="pan_tilt_static_state",
-            output="screen",
-        ))
 
     # 6. Wrist camera (D415/D405, model + serial from robot_config.yaml)
     if LaunchConfiguration("enable_wrist_camera").perform(context).lower() == "true":
@@ -409,8 +400,8 @@ def generate_launch_description():
 
     declare_pan_tilt_cmd = DeclareLaunchArgument(
         "enable_pan_tilt",
-        default_value="false",  # pan-tilt tower (motors + L515) not in use for now
-        description="Enable pan-tilt motors - Options: true/false",
+        default_value="false",  # tower taken off the robot (2026-12-16)
+        description="Pan-tilt tower mounted: adds it to the robot description and starts its motors - true/false",
     )
 
     declare_joystick_cmd = DeclareLaunchArgument(

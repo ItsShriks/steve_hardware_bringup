@@ -67,7 +67,7 @@ detect the layout. Every motion needs a button held the whole time: let go and i
   never moves the base. **LB + RB** goes through the WBC's QP: base and arm share the motion, and
   while the sticks are deflected the base also re-centres the arm, so the base may move when you
   only ask for "up". Press RB / let go of it under LB to switch between the two.
-  The arm keeps 2 cm from its own body (cabinet, base, pan-tilt) and from the floor, and stays inside
+  The arm keeps 2 cm from its own body (cabinet, base, laptop, teach pendant) and from the floor, and stays inside
   its joint limits. The base keeps 15 cm from whatever the LiDARs see, and does not move at all without
   fresh scans. **Tables and objects are not checked for the arm: watch it.**
   LB must be pressed fresh with the sticks centred. Releasing LB stops at once, and 0.5 s later the arm
@@ -122,7 +122,7 @@ If you need to stop the automatic session and run drivers manually for debugging
 **Optional Arguments:**
 - `arm_type:=ur5e` (default: ur5e)
 - `enable_camera:=true` (default: false) — pan-tilt L515
-- `enable_pan_tilt:=true` (default: false) — pan-tilt motors
+- `enable_pan_tilt:=true` (default: false) — only with the pan-tilt tower mounted (taken off 2026-12-16): adds it to the URDF and starts its motors
 - `enable_wrist_camera:=true` (default: false) — wrist RealSense on the robot's USB (`wrist_camera.launch.py`); the D435i on the 2F-85 is on the PC's USB instead (steve_wbc `gripper_camera.launch.py`)
 - `enable_joystick:=true` (default: true) — `false` for WBC tests: `neo_teleop2` publishes
   `/cmd_vel` continuously and would override the controller's base commands
