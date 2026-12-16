@@ -2,10 +2,8 @@
 """
 Restart the hardware bringup from the joystick: hold Back + Start for 3 s.
 
-Runs OUTSIDE the bringup, so it still works when the bringup is stuck or dead: preferably as the
-systemd user service `steve-joywatch` (scripts/install_joywatch_service: starts at boot, restarted
-when it dies or is killed), else in the screen session `joywatch` that hardware_bringup.launch.py
-starts when no watcher runs. Only one instance acts (lock file); a second one waits. It reads the
+Runs OUTSIDE the bringup (its own screen session `joywatch`, started by hardware_bringup.launch.py
+when the joystick is enabled), so it still works when the bringup is stuck or dead. It reads the
 joystick device directly (/dev/input/js0, no ROS); joy_node can read the same device at the same time.
 
 Restart = Ctrl-C to the `bringup` screen session (clean shutdown: the wheels stop, the UR control
@@ -127,21 +125,6 @@ def watch(fd, args, state):
             restart(args)
 
 
-def take_lock(path):
-    """Single instance: block until no other watcher holds the lock (keep the file open)."""
-    f = open(path, "a")
-    logged = False
-    while True:
-        try:
-            fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            return f
-        except OSError:
-            if not logged:
-                log(f"another joystick restart watcher runs ({path}): waiting until it stops")
-                logged = True
-            time.sleep(5.0)
-
-
 def main():
     p = argparse.ArgumentParser(description="Restart the hardware bringup with Back + Start on the joystick")
     p.add_argument("--dev", default="/dev/input/js0")
@@ -152,12 +135,8 @@ def main():
     p.add_argument("--settle", type=float, default=3.0, help="seconds between stop and start")
     p.add_argument("--start_cmd", default=f"bash {os.path.expanduser('~/ROS_AUTOSTART.sh')}")
     p.add_argument("--dry_run", action="store_true", help="log only, do not restart")
-    p.add_argument("--lock", default=f"/tmp/joy_bringup_restart.{os.getuid()}.lock",
-                   help="lock file: only one watcher acts")
     args = p.parse_args()
 
-    lock = take_lock(args.lock)  # noqa: F841  (held for the life of the process)
-    log(f"watcher running (pid {os.getpid()})")
     state = {"last_restart": -1e9}
     waiting_logged = False
     while True:

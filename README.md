@@ -56,22 +56,11 @@ detect the layout. Every motion needs a button held the whole time: let go and i
   stops arriving. The move is a direct joint-space motion at 0.2 rad/s (like the web GUI arm
   buttons) **without collision checking**: watch the arm. It needs `scaled_joint_trajectory_controller`
   (active after the bringup; a WBC run switches the arm to velocity control).
-- **Bringup restart**: `scripts/joy_bringup_restart` reads `/dev/input/js0` directly (no ROS), so it
-  works when the bringup hangs or is dead. It sends Ctrl-C to the `bringup` screen session, waits up
-  to 20 s, closes it if needed and runs `~/ROS_AUTOSTART.sh` again (with no bringup running it just
-  starts one). Ignored while LB or RB is held, once per press, at most every 30 s.
-  Log: `~/ros_logs/joy_bringup_restart.log`.
-  - **Recommended: as a service** (once per robot, no sudo; `neobotix` has lingering on):
-    ```bash
-    ~/steve_ros2_ws/src/steve_hardware_bringup/scripts/install_joywatch_service
-    systemctl --user status steve-joywatch
-    ```
-    The systemd user service `steve-joywatch` starts at boot and is restarted 2 s after it dies or
-    is killed, independent of the bringup. Restarting the service never touches the bringup it
-    started (`KillMode=process`). Remove it with `install_joywatch_service --remove`.
-  - Without the service, the bringup starts the watcher in the screen session `joywatch` (it
-    survives bringup restarts, but nothing restarts it if it is killed). When the service or any
-    other watcher already runs, the bringup starts none; a lock file makes sure only one watcher acts.
+- **Bringup restart**: runs in its own screen session `joywatch` (started by the first bringup,
+  it survives the restarts and reads `/dev/input/js0` directly, so it works when the bringup hangs).
+  It sends Ctrl-C to the `bringup` session, waits up to 20 s, closes it if needed and runs
+  `~/ROS_AUTOSTART.sh` again. Ignored while LB or RB is held, once per press, at most every 30 s.
+  Log: `~/ros_logs/joy_bringup_restart.log` (`screen -r joywatch`).
 - **After a reconnect** (receiver unplugged / moved to another USB port, X/D switch flipped) the
   F710 reports untouched sticks as full scale. `neo_teleop2` treats such a stick as centred until it
   has been moved once, so you can drive right away (before 2026-12-16 the pad looked dead until a
