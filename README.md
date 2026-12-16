@@ -44,16 +44,44 @@ detect the layout. Every motion needs a button held the whole time: let go and i
 | Hold | Does | Node |
 |---|---|---|
 | **RB** + sticks | drive the base (left stick: x / y, right stick: turn) | `neo_teleop2` |
+| **LB** + sticks | move the gripper with the **arm only** (base still) | `steve_wbc joy_wbc` |
+| **LB + RB** + sticks | move the gripper with the **whole body** (base + arm) | `steve_wbc joy_wbc` |
 | **LB + Y** | arm to `explore` | `steve_manipulation joy_arm` |
 | **LB + B** | arm to `parked` | `steve_manipulation joy_arm` |
 | **Back + Start** for 3 s | restart the bringup | `scripts/joy_bringup_restart` |
 | X (D mode) / A (X mode), base standing still | re-home the wheel steering | Neobotix drivers |
 
+- **Gripper from the sticks** (LB, LB + RB), in the robot's frame (forward = the NEOBOTIX side):
+
+  | Input | Gripper |
+  |---|---|
+  | left stick | forward / back, left / right |
+  | right stick up / down | up / down |
+  | right stick left / right | turn about the vertical |
+  | D-pad up / down | tilt about the robot's left-right axis (up = tip up when it points forward) |
+  | D-pad left / right | tilt about the robot's forward axis |
+
+  Up to 0.10 m/s and 0.30 rad/s. With the sticks centred the gripper holds its pose. **LB alone**
+  never moves the base. **LB + RB** goes through the WBC's QP: base and arm share the motion, and
+  while the sticks are deflected the base also re-centres the arm, so the base may move when you
+  only ask for "up". Press RB / let go of it under LB to switch between the two.
+  The arm keeps 2 cm from its own body (cabinet, base, pan-tilt) and from the floor, and stays inside
+  its joint limits. The base keeps 15 cm from whatever the LiDARs see, and does not move at all without
+  fresh scans. **Tables and objects are not checked for the arm: watch it.**
+  LB must be pressed fresh with the sticks centred. Releasing LB stops at once, and 0.5 s later the arm
+  goes back to the trajectory controller. EM / scanner stop, no `/joy` for 0.3 s, a receiver reconnect
+  or stale `/joint_states` / `/odom` also stop it, and LB must be pressed again. The arm is switched to
+  velocity control (`arm_velocity_watchdog`) only when the sticks first move. `joy_wbc` refuses while
+  a WBC run commands the arm (another publisher on `/arm_velocity_cmd`, or
+  `forward_velocity_controller` already active). While LB is held `neo_teleop2` publishes nothing
+  (`inhibit_button: 4`), so `/cmd_vel` has a single source. Off with `joy_wbc:=false`.
+  Log lines: `[joy_wbc]` in the bringup screen.
 - **Arm poses**: the arm moves only while both buttons stay held, and only after the combination
   was pressed fresh. Releasing either button cancels the motion at once (the trajectory controller
-  holds the arm where it is); press again to continue. No arm motion while RB is held (base and
-  arm never move together from the pad), while the EM-stop system reports a stop, or when `/joy`
-  stops arriving. The move is a direct joint-space motion at 0.2 rad/s (like the web GUI arm
+  holds the arm where it is); press again to continue. No pose motion while RB is held, while the
+  EM-stop system reports a stop, or when `/joy` stops arriving. Pressing Y / B while jogging with LB
+  hands the arm back to the trajectory controller at once; `joy_arm` re-sends its goal for up to 2.5 s
+  while that switch happens. The move is a direct joint-space motion at 0.2 rad/s (like the web GUI arm
   buttons) **without collision checking**: watch the arm. It needs `scaled_joint_trajectory_controller`
   (active after the bringup; a WBC run switches the arm to velocity control).
 - **Bringup restart**: runs in its own screen session `joywatch` (started by the first bringup,
@@ -91,6 +119,8 @@ If you need to stop the automatic session and run drivers manually for debugging
   `/cmd_vel` continuously and would override the controller's base commands
 - `joy_arm:=true` (default: true, with the joystick) — LB + Y / LB + B arm poses (`steve_manipulation joy_arm`,
   skipped when `steve_manipulation` is not installed)
+- `joy_wbc:=true` (default: true, with the joystick) — LB / LB + RB move the gripper with the arm only /
+  the whole body (`steve_wbc joy_wbc`, skipped when `steve_wbc` is not installed)
 - `joy_restart:=true` (default: true, with the joystick) — Back + Start 3 s restarts the bringup (screen `joywatch`)
 - `ur_autostart:=true` (default: true) — `ur_autostart` node keeps the arm ready: powers it on and
   releases the brakes (`ur_power_on`, default true; the joints click and may move ~1 mm), starts the

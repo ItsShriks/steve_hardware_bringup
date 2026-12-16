@@ -176,6 +176,23 @@ def execution_stage(
                 print("\033[33m[hardware_bringup] steve_manipulation joy_arm not installed: no joystick "
                       "arm poses (pull + colcon build --packages-select steve_manipulation)\033[0m")
 
+        # Joystick arm / whole body (steve_wbc joy_wbc, if installed): hold LB -> the sticks move the
+        # gripper with the arm only, LB + RB -> with base and arm (WBC QP); release = stop.
+        # neo_teleop2 stays silent while LB is held (inhibit_button).
+        if LaunchConfiguration("joy_wbc").perform(context).lower() == "true":
+            try:
+                from ament_index_python.packages import get_package_prefix
+                joy_wbc_exe = os.path.join(get_package_prefix("steve_wbc"), "lib", "steve_wbc", "joy_wbc")
+            except PackageNotFoundError:
+                joy_wbc_exe = None
+            if joy_wbc_exe and os.path.exists(joy_wbc_exe):
+                launches.append(Node(package="steve_wbc", executable="joy_wbc", name="joy_wbc",
+                                     output="screen", emulate_tty=True,
+                                     arguments=["--bringup_tool", arm_tool]))
+            else:
+                print("\033[33m[hardware_bringup] steve_wbc joy_wbc not installed: no joystick arm / "
+                      "whole-body control (pull + colcon build --packages-select steve_wbc)\033[0m")
+
         # Joystick bringup restart (hold Back + Start 3 s): a watcher in its own screen session
         # `joywatch`, outside this launch, so it survives the restart it triggers and works when
         # the bringup hangs. Started once; it keeps running across bringup restarts.
@@ -406,6 +423,12 @@ def generate_launch_description():
         description="with enable_joystick: arm to the named poses from the pad (steve_manipulation joy_arm): "
                     "hold LB + Y -> explore, LB + B -> parked; release = stop; no collision checking",
     )
+    declare_joy_wbc_cmd = DeclareLaunchArgument(
+        "joy_wbc",
+        default_value="true",
+        description="with enable_joystick: move the gripper from the sticks (steve_wbc joy_wbc): hold LB = arm "
+                    "only, LB + RB = whole body (base + arm); release = stop",
+    )
     declare_joy_restart_cmd = DeclareLaunchArgument(
         "joy_restart",
         default_value="true",
@@ -476,6 +499,7 @@ def generate_launch_description():
     ld.add_action(declare_wrist_camera_cmd)
     ld.add_action(declare_joystick_cmd)
     ld.add_action(declare_joy_arm_cmd)
+    ld.add_action(declare_joy_wbc_cmd)
     ld.add_action(declare_joy_restart_cmd)
     ld.add_action(declare_ur_autostart_cmd)
     ld.add_action(declare_ur_wait_cmd)
