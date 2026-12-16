@@ -50,6 +50,10 @@ def _start_joy_restart_watcher():
     from ament_index_python.packages import get_package_prefix
     exe = os.path.join(get_package_prefix("steve_hardware_bringup"), "lib", "steve_hardware_bringup",
                        "joy_bringup_restart")
+    if not os.path.exists(exe):
+        print("\033[33m[hardware_bringup] joy_bringup_restart not installed: no joystick bringup restart "
+              "(colcon build --packages-select steve_hardware_bringup)\033[0m")
+        return
     log = os.path.expanduser("~/ros_logs/joy_bringup_restart.log")
     os.makedirs(os.path.dirname(log), exist_ok=True)
     subprocess.Popen(["screen", "-dmS", "joywatch", "-L", "-Logfile", log, "python3", exe],
@@ -157,12 +161,20 @@ def execution_stage(
         # Joystick arm poses (steve_manipulation joy_arm, if installed): hold LB + Y -> explore,
         # LB + B -> parked; release = the arm stops
         if LaunchConfiguration("joy_arm").perform(context).lower() == "true":
+            # never let a missing / not-yet-built joy_arm break the bringup (2026-12-16: an old
+            # steve_manipulation without joy_arm aborted the whole launch)
             try:
-                get_package_share_directory("steve_manipulation")
+                from ament_index_python.packages import get_package_prefix
+                joy_arm_exe = os.path.join(get_package_prefix("steve_manipulation"), "lib",
+                                           "steve_manipulation", "joy_arm")
+            except PackageNotFoundError:
+                joy_arm_exe = None
+            if joy_arm_exe and os.path.exists(joy_arm_exe):
                 launches.append(Node(package="steve_manipulation", executable="joy_arm",
                                      name="joy_arm", output="screen"))
-            except PackageNotFoundError:
-                print("[hardware_bringup] steve_manipulation not installed: no joystick arm poses")
+            else:
+                print("\033[33m[hardware_bringup] steve_manipulation joy_arm not installed: no joystick "
+                      "arm poses (pull + colcon build --packages-select steve_manipulation)\033[0m")
 
         # Joystick bringup restart (hold Back + Start 3 s): a watcher in its own screen session
         # `joywatch`, outside this launch, so it survives the restart it triggers and works when
