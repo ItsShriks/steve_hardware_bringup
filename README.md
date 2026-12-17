@@ -7,13 +7,22 @@ This package manages the startup and coordination of all physical robot componen
 ## Overview
 
 The robot is designed for **hands-off startup**:
-1. **Power On**: Turn the key switch to ON.
-2. **Auto-Start**: The system automatically runs `ROS_AUTOSTART.sh` on boot.
+1. **Power On**: Turn the key switch to ON (and the UR controller; pendant in **Remote Control**).
+2. **Auto-Start**: when the `neobotix` user logs in (`~/.config/autostart/ROS-Neobotix-Autostart.desktop`)
+   `~/ROS_AUTOSTART.sh` starts the bringup in the screen session `bringup`. By hand: the alias `bringup`.
 3. **Initialization**:
    - **Base**: MMO-700 omnidirectional platform.
-   - **Arm**: UR5e with Robotiq gripper.
-   - **Sensors**: LiDARs, RealSense L515, IMU.
-   - **Input**: Logitech joystick.
+   - **Arm**: UR5e with the Robotiq 2F-85. `ur_autostart` powers the arm on, releases the brakes and
+     starts the control script itself (headless, no program on the pendant): see `ur_autostart` below.
+   - **Sensors**: both SICK S300 LiDARs. The pan-tilt tower (L515) is off the robot; the wrist D435i is
+     on the PC's USB.
+   - **Input**: Logitech F710 joystick: base, arm, gripper and a bringup restart — read
+     [Joystick](#joystick-logitech-f710) before using it.
+
+> **Plug the Ethernet cable in BEFORE the bringup starts.** Fast DDS only announces the network
+> interfaces that existed when a node started: with the cable plugged in later, a laptop on the cable
+> sees no robot topics (the web GUI then says "safety stop active (no LiDAR data)"). Restart the
+> bringup (Back + Start for 3 s on the joystick) after plugging it in.
 
 ---
 
@@ -38,8 +47,15 @@ tail -f /home/neobotix/ros_logs/bringup.log
 
 ## Joystick (Logitech F710)
 
+**Changed on 2026-12-16** — the pad now moves the arm and the gripper too, not only the base.
+LB is the arm button: never hold LB unless you mean to move the arm.
+
 Works with the X/D switch on the back in either position (X = XInput, D = DirectInput); the nodes
 detect the layout. Every motion needs a button held the whole time: let go and it stops.
+
+All of this is the `test` profile (this branch). The LB rows also need `steve_wbc` and
+`steve_manipulation`; without them the bringup skips those nodes with a warning. The `dev` profile's
+bringup drives only the base (RB) and has no Back + Start restart; holding LB there just stops the base.
 
 | Hold | Does | Node |
 |---|---|---|
@@ -67,9 +83,9 @@ detect the layout. Every motion needs a button held the whole time: let go and i
   never moves the base. **LB + RB** goes through the WBC's QP: base and arm share the motion, and
   while the sticks are deflected the base also re-centres the arm, so the base may move when you
   only ask for "up". Press RB / let go of it under LB to switch between the two.
-  The arm keeps 2 cm from its own body (cabinet, base, laptop, teach pendant) and from the floor, and stays inside
-  its joint limits. The base keeps 15 cm from whatever the LiDARs see, and does not move at all without
-  fresh scans. **Tables and objects are not checked for the arm: watch it.**
+  The arm keeps 2 cm from its own body (cabinet, base, laptop, teach pendant) and from the floor, and
+  stays inside its joint limits. The base keeps 10 cm (`--d_safe_lidar`) from whatever the LiDARs see,
+  and does not move at all without fresh scans. **Tables and objects are not checked for the arm: watch it.**
   LB must be pressed fresh with the sticks centred. Releasing LB stops at once, and 0.5 s later the arm
   goes back to the trajectory controller. EM / scanner stop, no `/joy` for 0.3 s, a receiver reconnect
   or stale `/joint_states` / `/odom` also stop it, and LB must be pressed again. The arm is switched to
@@ -141,6 +157,9 @@ If you need to stop the automatic session and run drivers manually for debugging
   Never sends a motion.
 - `ur_headless:=true` (default: true) — UR driver in headless mode: it sends the control script
   itself, no program on the pendant. `false`: the External Control program (URCap).
+- `ur_wait:=running|booted|false` (default `running`; `ROS_AUTOSTART.sh` passes `booted`) — when the UR
+  driver, its controllers and `ur_autostart` start: once the arm is powered on with brakes released /
+  once the UR controller answers / at once. The base, LiDARs and joystick always start right away.
 - `ur_power_on:=false` — leave power-on and brake release to the pendant.
 - `arm_tool:=robotiq_2f_85|ability_hand|camera|none` — end effector in the robot description/TF: `robotiq_2f_85`
   (default since 2026-11-10: the Robotiq 2F-85 on the tool connector; the UR driver then runs WITHOUT tool
@@ -152,6 +171,8 @@ If you need to stop the automatic session and run drivers manually for debugging
   flange, links `d415_tool_*`) or `none` (bare flange). The camera's optical frame is
   always the calibrated TF from steve_wbc `gripper_camera.launch.py` (`mount:=ability_hand|camera_only`).
   MoveIt (`steve_manipulation`) and the WBC need it; set it in `ROS_AUTOSTART.sh`.
+- `launch_gripper:=true` (default) — with `arm_tool:=robotiq_2f_85`, start the 2F-85's GripperCommand bridge.
+- `table_viz:=3114_table` (default) — table model shown in RViz (steve_wbc `config/tables/<name>.yaml`); `''` = off.
 
 `steve_manipulation` and `steve_wbc` launch files detect this running bringup (they look for
 `/controller_manager`) and do **not** start a second UR driver (`launch_bringup:=auto`).
@@ -259,6 +280,8 @@ port (`192.168.60.90`) runs a DHCP server, so the laptop gets `192.168.60.x`.
   ip route    # with the cable in: the only "default" line is on the Wi-Fi device
   ```
 
+* **Cable before bringup.** Plug the cable in before the robot's bringup starts, or restart the bringup
+  afterwards (Back + Start 3 s): bringup nodes started without the wired link are never seen over it.
 * **No link** (`ip link` shows `NO-CARRIER`, NetworkManager `unavailable`): nothing is answering at the other end —
   robot PC off or rebooting (check whether `10.7.4.213` answers), wrong port on the robot, or the cable.
 * **Wi-Fi vs. Ethernet is picked per terminal:** `~/.ros/steve_dds.sh` uses the Ethernet profile
