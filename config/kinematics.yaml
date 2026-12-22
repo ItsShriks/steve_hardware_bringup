@@ -16,8 +16,11 @@
 
     can_iface: can0
     motor_timeout: 0.2
-    cmd_timeout: 0.2
-    trajectory_timeout: 0.1
+    # cmd_vel / drive-command gap after which the base stops [s]. 0.1 s stopped the wheels ~3x per second
+    # while driving (stop-and-go, 2026-12-16: commands up to 0.5 s late, only while driving). The base
+    # controller now really zeroes its command on a cmd_vel timeout (it kept the last one before).
+    cmd_timeout: 0.3
+    trajectory_timeout: 0.25
     home_vel: -1.0
 
     drive0:

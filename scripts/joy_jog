@@ -1,0 +1,388 @@
+#!/usr/bin/env python3
+"""
+joy_jog — move the gripper with the joystick, arm only. The base never moves while LB is held.
+
+    ros2 run steve_hardware_bringup joy_jog      (started by the hardware bringup with the joystick)
+
+Logitech F710 (both positions of the X/D switch on its back):
+    hold RB         base only (neo_teleop2)
+    hold LB         arm only: the sticks move the gripper
+    LB + RB         nothing moves: base and arm are driven separately
+    LB + Y / B      arm to `explore` / `parked` (joy_arm; the sticks are ignored)
+
+Sticks (robot frame: forward = the NEOBOTIX side, left, up):
+    left stick      gripper forward / back, left / right
+    right stick     up / down: gripper up / down;  left / right: turn the gripper about the vertical
+    D-pad           up / down: tilt about the robot's left-right axis;  left / right: about its forward axis
+
+Damped least-squares velocity control on the arm chain read from /robot_description, sent through
+arm_velocity_watchdog (zero after 0.1 s without a command).
+
+Safety:
+  * moves only while LB stays held; release = zero velocity at once, and `switch_back_delay` s later the
+    arm goes back to the trajectory controller;
+  * LB must be pressed fresh, with the sticks centred;
+  * /joy older than `joy_stale_timeout`, an EM / scanner stop or stale /joint_states stop the motion, and LB
+    must be released and pressed again;
+  * slows down and stops before joint limits, the floor, the robot's own body (base, cabinet, laptop, teach
+    pendant) and gripper / camera against the arm. These are coarse shapes (spheres and boxes);
+  * tables, objects, people and cables are NOT known to it: watch the arm;
+  * refuses while another node commands /arm_velocity_cmd or already uses velocity control.
+"""
+
+import time
+import xml.etree.ElementTree as ET
+
+import numpy as np
+
+ARM_JOINTS = ("shoulder_pan_joint", "shoulder_lift_joint", "elbow_joint", "wrist_1_joint", "wrist_2_joint",
+              "wrist_3_joint")
+# robot body in base_link [m], (min, max): MPO-700 body and cabinet (their meshes), laptop, teach pendant
+BODY_BOXES = np.array([
+    [[-0.325, -0.255, 0.00], [0.305, 0.255, 0.35]],
+    [[-0.205, -0.262, 0.35], [0.348, 0.262, 0.77]],
+    [[-0.175, -0.185, 0.769], [0.105, 0.215, 0.799]],
+    [[-0.285, -0.160, 0.475], [-0.195, 0.140, 0.705]],
+])
+FLOOR_Z = 0.0
+
+
+def rpy_matrix(r, p, y):
+    cr, sr, cp, sp, cy, sy = np.cos(r), np.sin(r), np.cos(p), np.sin(p), np.cos(y), np.sin(y)
+    return np.array([[cy * cp, cy * sp * sr - sy * cr, cy * sp * cr + sy * sr],
+                     [sy * cp, sy * sp * sr + cy * cr, sy * sp * cr - cy * sr],
+                     [-sp, cp * sr, cp * cr]])
+
+
+def axis_rotation(a, q):
+    K = np.array([[0, -a[2], a[1]], [a[2], 0, -a[0]], [-a[1], a[0], 0]])
+    return np.eye(3) + np.sin(q) * K + (1 - np.cos(q)) * K @ K
+
+
+class ArmModel:
+    """Kinematics (base_link -> gripper) and coarse collision shapes of the arm, from the URDF."""
+
+    def __init__(self, urdf, prefix="ur5e", base="base_link"):
+        self.joints = [prefix + j for j in ARM_JOINTS]
+        by_child, self.links = {}, set()
+        root = ET.fromstring(urdf)
+        for link in root.findall("link"):
+            self.links.add(link.get("name"))
+        for j in root.findall("joint"):
+            o, ax, lim = j.find("origin"), j.find("axis"), j.find("limit")
+            T = np.eye(4)
+            if o is not None:
+                T[:3, :3] = rpy_matrix(*map(float, o.get("rpy", "0 0 0").split()))
+                T[:3, 3] = [float(v) for v in o.get("xyz", "0 0 0").split()]
+            by_child[j.find("child").get("link")] = dict(
+                name=j.get("name"), parent=j.find("parent").get("link"), T=T,
+                axis=np.array([float(v) for v in ax.get("xyz").split()]) if ax is not None else np.array([1., 0, 0]),
+                lim=(float(lim.get("lower", -2 * np.pi)), float(lim.get("upper", 2 * np.pi)))
+                if lim is not None else None)
+        tool0 = prefix + "tool0"
+        self.tip = next(t for t in ("gripper_tcp", tool0) if t in self.links)
+        self.base, self.by_child, self._chains = base, by_child, {}
+        self.limits = np.array([next(j["lim"] for j in by_child.values() if j["name"] == n) for n in self.joints])
+
+        # collision spheres: (link, points in the link, radius, group)
+        seg = lambda a, b, n: np.linspace(a, b, n)
+        shapes = [
+            (prefix + "upper_arm_link", seg([-0.10, 0, 0.138], [-0.425, 0, 0.138], 6), 0.065, "upper"),
+            (prefix + "forearm_link", seg([0, 0, 0.007], [-0.30, 0, 0.007], 6), 0.055, "fore"),  # to the wrist
+            (prefix + "wrist_1_link", np.zeros((1, 3)), 0.055, "wrist"),
+            (prefix + "wrist_2_link", np.zeros((1, 3)), 0.055, "wrist"),
+        ]
+        tip_in_tool = self._fixed(tool0, self.tip)[:3, 3]
+        length = max(np.linalg.norm(tip_in_tool), 0.05)
+        shapes.append((tool0, seg([0, 0, 0], [0, 0, length], 5), 0.06, "tool"))
+        cam = next((c for c in ("droid_d435i", "wrist_camera_link") if c in self.links), None)
+        if cam:
+            off = [0.0325, 0, -0.01] if cam == "droid_d435i" else [0, 0, 0]   # housing centre
+            shapes.append((cam, np.array([off]), 0.05, "tool"))
+        self.shapes = shapes
+        group = np.concatenate([[g] * len(p) for _, p, _, g in shapes])
+        self.radius = np.concatenate([[r] * len(p) for _, p, r, _ in shapes])
+        # self pairs: gripper / camera against the upper arm and against the forearm
+        self.pairs = np.array([(i, j) for i in np.where(group == "tool")[0]
+                               for j in np.where((group == "upper") | (group == "fore"))[0]])
+
+    def _chain(self, link, stop):
+        key = (link, stop)
+        if key not in self._chains:
+            self._chains[key] = self._find_chain(link, stop)
+        return self._chains[key]
+
+    def _find_chain(self, link, stop):
+        out = []
+        while link != stop:
+            if link not in self.by_child:
+                raise ValueError(f"no chain {stop} -> {link} in the robot description")
+            out.append(self.by_child[link])
+            link = out[-1]["parent"]
+        return out[::-1]
+
+    def _fixed(self, a, b):
+        T = np.eye(4)
+        for j in self._chain(b, a):
+            T = T @ j["T"]
+        return T
+
+    def fk(self, q, link, jac=False):
+        T, axes = np.eye(4), []
+        qd = dict(zip(self.joints, q))
+        for j in self._chain(link, self.base):
+            T = T @ j["T"]
+            if j["name"] in qd:
+                axes.append((self.joints.index(j["name"]), T[:3, :3] @ j["axis"], T[:3, 3].copy()))
+                R = np.eye(4)
+                R[:3, :3] = axis_rotation(j["axis"], qd[j["name"]])
+                T = T @ R
+        if not jac:
+            return T
+        J = np.zeros((6, 6))
+        for i, a, p in axes:
+            J[:3, i], J[3:, i] = np.cross(a, T[:3, 3] - p), a
+        return T, J
+
+    def clearances(self, q):
+        """Distances [m] of every monitored pair: arm vs body boxes, vs floor, gripper vs arm."""
+        P = []
+        for link, pts, _, _ in self.shapes:
+            T = self.fk(q, link)
+            P.append(pts @ T[:3, :3].T + T[:3, 3])
+        P = np.vstack(P)
+        lo, hi = BODY_BOXES[:, 0][:, None], BODY_BOXES[:, 1][:, None]
+        out = np.linalg.norm(np.maximum(np.maximum(lo - P, P - hi), 0), axis=2)
+        inside = np.min(np.minimum(P - lo, hi - P), axis=2)
+        body = np.where(out > 0, out, -inside) - self.radius
+        floor = P[:, 2] - FLOOR_Z - self.radius
+        i, j = self.pairs.T
+        own = np.linalg.norm(P[i] - P[j], axis=1) - self.radius[i] - self.radius[j]
+        return np.concatenate([body.ravel(), floor, own])
+
+
+def jog_velocity(model, q, twist, max_vel=0.4, damping=0.08, margin=0.03, slow=0.06, limit_margin=0.05,
+                 lookahead=0.1):
+    """Joint velocities for the gripper twist [vx vy vz wx wy wz] (base_link), and what slows it ('' = nothing)."""
+    _, J = model.fk(q, model.tip, jac=True)
+    U, s, Vt = np.linalg.svd(J)
+    # damping only near a singularity (elbow stretched, wrist aligned)
+    lam2 = damping ** 2 * max(0.0, 1.0 - (s[-1] / damping) ** 2)
+    qd = Vt.T @ ((s / (s ** 2 + lam2 + 1e-12)) * (U.T @ twist))
+    qd *= min(1.0, max_vel / max(np.max(np.abs(qd)), 1e-9))
+    why = ""
+    # joint limits: a joint moving towards its limit slows everything down
+    room = np.where(qd > 0, model.limits[:, 1] - q, q - model.limits[:, 0]) - limit_margin
+    moving = np.abs(qd) > 1e-6
+    scale = float(np.clip(np.min(np.where(moving, room, np.inf)) / 0.15, 0, 1)) if moving.any() else 1.0
+    if scale < 0.05:
+        why = "joint limit"
+    # own body / floor: only pairs that get closer count, so the arm can always move away
+    d0, d1 = model.clearances(q), model.clearances(q + qd * lookahead)
+    closing = d1 < d0 - 1e-6
+    if closing.any():
+        c = float(np.clip((np.min(d1[closing]) - margin) / slow, 0, 1))
+        if c < 0.05:
+            why = "own body or floor"
+        scale = min(scale, c)
+    return qd * scale, why
+
+
+class JoyJog:
+    def __init__(self, node):
+        from controller_manager_msgs.srv import ListControllers, SwitchController
+        from rclpy.qos import DurabilityPolicy, QoSProfile
+        from sensor_msgs.msg import JointState, Joy
+        from std_msgs.msg import Float64MultiArray, String
+        from joy_common import EmStopMonitor, Pad
+        self.node, self.log = node, node.get_logger()
+        self.Float64MultiArray, self.List, self.Switch = Float64MultiArray, ListControllers, SwitchController
+        p = lambda name, default: node.declare_parameter(name, default).value
+        self.lin, self.ang = p("lin_speed", 0.10), p("ang_speed", 0.30)      # full stick [m/s], [rad/s]
+        self.max_vel, self.max_acc = p("max_joint_vel", 0.4), p("max_joint_acc", 1.5)
+        self.rate = p("rate", 50.0)
+        self.joy_stale, self.js_stale = p("joy_stale_timeout", 0.3), p("joint_stale_timeout", 0.2)
+        self.back_delay = p("switch_back_delay", 0.5)
+        self.prefix = p("joint_prefix", "ur5e")
+        self.traj, self.vel = p("traj_controller", "scaled_joint_trajectory_controller"), \
+            p("vel_controller", "forward_velocity_controller")
+        self.topic = p("arm_vel_topic", "/arm_velocity_cmd")
+
+        self.pad, self.em = Pad(), EmStopMonitor(node)
+        self.model, self.q, self.t_q = None, {}, -np.inf
+        self.state = "idle"           # idle | ready (LB held, sticks were centred) | moving
+        self.need_release = True      # LB held at start does not count
+        self.switched = False         # velocity controller active because of this node
+        self.busy = False             # a controller service call is running
+        self.t_stop, self.t_retry = 0.0, 0.0
+        self.qd = np.zeros(6)
+        self.last_log = ""
+
+        latched = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL)
+        node.create_subscription(String, "/robot_description", self._urdf_cb, latched)
+        node.create_subscription(JointState, "/joint_states", self._js_cb, 50)
+        node.create_subscription(Joy, "/joy", self.pad.update, 10)
+        self.pub = node.create_publisher(Float64MultiArray, self.topic, 10)
+        self.list_cli = node.create_client(ListControllers, "/controller_manager/list_controllers")
+        self.switch_cli = node.create_client(SwitchController, "/controller_manager/switch_controller")
+        node.create_timer(1.0 / self.rate, self.tick)
+        self.log.info(f"arm jog ready: hold LB, the sticks move the gripper ({self.lin:.2f} m/s, {self.ang:.2f} "
+                      "rad/s); release = stop. Tables and objects are NOT checked.")
+
+    # ── inputs ────────────────────────────────────────────────────────────────
+    def _urdf_cb(self, msg):
+        try:
+            model = ArmModel(msg.data, self.prefix)
+        except Exception as e:  # noqa: BLE001 - a description without the arm must not kill the node
+            self.log.error(f"robot description not usable for the arm jog: {e}")
+            return
+        self.model = model
+        self.log.info(f"moving {model.tip}")
+
+    def _js_cb(self, msg):
+        got = {n: x for n, x in zip(msg.name, msg.position) if n.startswith(self.prefix)}
+        if len(got) >= 6:             # /joint_states also carries the wheels
+            self.q.update(got)
+            self.t_q = time.monotonic()
+
+    def _say(self, text):
+        if text != self.last_log:
+            self.log.warn(text)
+            self.last_log = text
+
+    # ── controllers ───────────────────────────────────────────────────────────
+    def _to_velocity(self):
+        """Check that nobody else uses the velocity control, then switch to it."""
+        if self.node.count_publishers(self.topic) > 1:
+            return self._stop(f"another node publishes {self.topic}", True)
+        if not (self.list_cli.service_is_ready() and self.switch_cli.service_is_ready()):
+            return self._stop("controller manager not available (arm driver running?)", True)
+        self.busy = True
+        self.list_cli.call_async(self.List.Request()).add_done_callback(self._listed)
+
+    def _listed(self, future):
+        self.busy = False
+        states = {c.name: c.state for c in future.result().controller} if future.result() else {}
+        if states.get(self.vel) == "active":
+            return self._stop(f"{self.vel} is already active (another node uses the arm)", True)
+        if states.get(self.vel) != "inactive" or states.get(self.traj) != "active":
+            return self._stop(f"arm not ready: {self.traj} {states.get(self.traj)}, {self.vel} "
+                              f"{states.get(self.vel)}", True)
+        if self.state == "moving":
+            self._switch(self.vel, self.traj, True)
+
+    def _switch(self, on, off, to_velocity):
+        self.busy = True
+        req = self.Switch.Request(activate_controllers=[on], deactivate_controllers=[off],
+                                  strictness=self.Switch.Request.STRICT)
+
+        def done(future):
+            self.busy = False
+            if future.result() is not None and future.result().ok:
+                self.switched = to_velocity
+            elif to_velocity:
+                self._stop(f"could not switch to {on}", True)
+            else:
+                self._say(f"could not switch back to {on}: trying again")
+                self.t_retry = time.monotonic() + 2.0
+        self.switch_cli.call_async(req).add_done_callback(done)
+
+    # ── motion ────────────────────────────────────────────────────────────────
+    def _send(self, qd):
+        self.pub.publish(self.Float64MultiArray(data=[float(v) for v in qd]))
+
+    def _stop(self, why, need_release=False):
+        if self.state == "moving":
+            self._send(np.zeros(6))
+            self.t_stop = time.monotonic()
+            self.log.info(f"stopped ({why})")
+        elif need_release:
+            self._say(f"not moving: {why}")
+        self.qd = np.zeros(6)
+        self.state = "idle"
+        self.need_release = self.need_release or need_release
+
+    def _twist(self):
+        a = self.pad.axis
+        return np.array([self.lin * a("LY"), self.lin * a("LX"), self.lin * a("RY"),
+                         self.ang * a("HX"), -self.ang * a("HY"), self.ang * a("RX")])
+
+    def tick(self):
+        now, pad = time.monotonic(), self.pad
+        stale = pad.age() > self.joy_stale
+        if pad.fresh_needed:
+            pad.fresh_needed = False
+            self._stop("joystick (re)connected", self.state != "idle")
+            self.need_release = True
+        pose = not stale and pad.held("LB") and (pad.held("Y") or pad.held("B"))
+        wanted = not stale and pad.held("LB") and not pad.held("RB") and not pose
+        if not wanted:
+            if stale and self.state != "idle":
+                self._stop("no /joy (wireless dropout?)", True)
+            elif self.state != "idle":
+                self._stop("LB released" if not pad.held("LB") else "LB + Y / B" if pose else "LB + RB: nothing moves")
+            if not stale and not pad.held("LB"):
+                self.need_release, self.last_log = False, ""
+            elif not stale and pad.held("RB"):
+                self.need_release = True          # both deadmen: start again with LB alone
+        if self.state != "moving":
+            # hand the arm back (at once for LB + Y / B: joy_arm needs the trajectory controller)
+            if self.switched and not self.busy and now > self.t_retry and (pose or now - self.t_stop > self.back_delay):
+                self._switch(self.traj, self.vel, False)
+            if not wanted or self.need_release or self.busy:
+                return
+        red, why = self.em.status()
+        if red:
+            return self._stop(why, True)
+        twist = self._twist()
+        if self.state == "idle":
+            if np.any(twist):
+                return self._say("LB pressed with the sticks off centre: centre them first")
+            self.state = "ready"
+            return
+        if self.state == "ready" and not np.any(twist):
+            return
+        if self.model is None:
+            return self._stop("no /robot_description with the arm yet", True)
+        if now - self.t_q > self.js_stale:
+            return self._stop("no fresh /joint_states of the arm", True)
+        if self.state == "ready":
+            self.state, self.qd = "moving", np.zeros(6)
+            self.log.info("arm: moving")
+            if not self.switched:
+                self._to_velocity()
+            return
+        if not self.switched or self.busy:
+            return                                # controller switch still running
+        q = np.array([self.q[j] for j in self.model.joints])
+        qd, why = jog_velocity(self.model, q, twist, self.max_vel)
+        if why:
+            self._say(f"holding off: {why}")
+        else:
+            self.last_log = ""
+        # ramp up smoothly; slowing down is never delayed
+        step = self.max_acc / self.rate
+        up = np.abs(qd) > np.abs(self.qd)
+        self.qd = np.where(up | (qd * self.qd < 0), self.qd + np.clip(qd - self.qd, -step, step), qd)
+        self._send(self.qd)
+
+
+def main():
+    import rclpy
+    from rclpy.node import Node
+    rclpy.init()
+    node = Node("joy_jog")
+    jog = JoyJog(node)
+    try:
+        rclpy.spin(node)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        if rclpy.ok():
+            jog._stop("node stopped")
+        node.destroy_node()
+        rclpy.try_shutdown()
+
+
+if __name__ == "__main__":
+    main()

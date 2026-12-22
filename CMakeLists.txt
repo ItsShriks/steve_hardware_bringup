@@ -26,6 +26,18 @@ install(DIRECTORY
   DESTINATION share/${PROJECT_NAME}/
 )
 
+# Nodes and tools: ros2 run steve_hardware_bringup joy_jog
+install(PROGRAMS
+  scripts/arm_velocity_watchdog
+  scripts/joy_arm
+  scripts/joy_bringup_restart
+  scripts/joy_jog
+  scripts/ur_autostart
+  scripts/wait_for_ur
+  DESTINATION lib/${PROJECT_NAME}
+)
+install(FILES scripts/joy_common.py DESTINATION lib/${PROJECT_NAME})
+
 if(BUILD_TESTING)
   find_package(ament_lint_auto REQUIRED)
   ament_lint_auto_find_test_dependencies()

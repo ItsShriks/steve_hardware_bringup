@@ -17,6 +17,6 @@
     <!-- Camera configuration -->
     <xacro:arg name="include_wrist_camera" default="true"/>
     <xacro:arg name="include_depth_camera" default="false"/>
-    <xacro:arg name="include_pan_tilt" default="true"/>
+    <xacro:arg name="include_pan_tilt" default="false"/>
 
 </robot>

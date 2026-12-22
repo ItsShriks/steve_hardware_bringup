@@ -1,0 +1,303 @@
+#!/usr/bin/env python3
+"""
+Joystick arm poses for Steve: hold-to-move to the poses `explore` and `parked` (config/arm_poses.yaml).
+
+    ros2 run steve_hardware_bringup joy_arm      (started by the hardware bringup with the joystick)
+
+Logitech F710 (both positions of the X/D switch on its back):
+    hold LB (arm deadman)  +  hold Y  ->  arm moves to `explore`
+    hold LB (arm deadman)  +  hold B  ->  arm moves to `parked`
+    hold LB (arm deadman)  +  hold RT ->  gripper closes  (until it holds an object or is closed)
+    hold LB (arm deadman)  +  hold LT ->  gripper opens
+Release either button and the motion is cancelled at once: the trajectory controller holds the
+arm where it is, the gripper stops where it is (an object already gripped stays held). Press the
+combination again to continue.
+
+Safety rules:
+  * the arm only moves while BOTH buttons stay held, and only after the combination was pressed
+    fresh (holding it while this node starts or the receiver reconnects does nothing);
+  * never while RB (the drive deadman) is held: base and arm never move together from the pad;
+  * /joy older than `joy_stale_timeout` (wireless dropout, receiver unplugged) cancels the motion;
+  * no motion while the EM-stop system reports a stop (EM button, scanner protective field), and a
+    running motion is cancelled when it does;
+  * direct joint-space move at `vel` (default 0.2 rad/s average) to the
+    scaled_joint_trajectory_controller: NO collision checking.
+    Watch the arm and let go when needed.
+Gripper: needs a GripperCommand server on `gripper_action` (a gripper driver / bridge). This package does
+not start one; without it LB + RT / LT only logs a warning.
+The trajectory controller must be the active arm controller (it is after the bringup). joy_jog (LB + sticks)
+switches to forward_velocity_controller and hands the arm back when Y / B is pressed.
+"""
+
+import os
+import time
+
+import rclpy
+import yaml
+from ament_index_python.packages import get_package_share_directory
+from rclpy.action import ActionClient
+from rclpy.node import Node
+
+from action_msgs.msg import GoalStatus
+from control_msgs.action import FollowJointTrajectory, GripperCommand
+from sensor_msgs.msg import JointState, Joy
+from trajectory_msgs.msg import JointTrajectoryPoint
+
+from joy_common import EmStopMonitor, Pad
+
+POSE_BUTTONS = {"explore": "Y", "parked": "B"}
+GRIP_TRIGGERS = {"close": "RT", "open": "LT"}
+
+
+class JoyArm(Node):
+    def __init__(self):
+        super().__init__("joy_arm")
+        self.vel = float(self.declare_parameter("vel", 0.2).value)            # rad/s, average
+        self.min_duration = float(self.declare_parameter("min_duration", 3.0).value)
+        self.joy_stale_timeout = float(self.declare_parameter("joy_stale_timeout", 0.3).value)
+        self.done_tol = float(self.declare_parameter("done_tol", 0.01).value)  # rad: already there
+        # a rejected goal is sent again while the buttons stay held, for this long [s]: joy_jog
+        # (LB = arm jog) hands the arm back to the trajectory controller only when Y / B is pressed
+        self.retry_window = float(self.declare_parameter("retry_window", 2.5).value)
+        action = self.declare_parameter(
+            "action", "/scaled_joint_trajectory_controller/follow_joint_trajectory").value
+        gripper_action = self.declare_parameter("gripper_action", "/gripper_controller/gripper_cmd").value
+        # GripperCommand positions: Robotiq 2F-85 knuckle 0 open .. 0.7929 closed
+        self.gripper_open = float(self.declare_parameter("gripper_open", 0.0).value)
+        self.gripper_closed = float(self.declare_parameter("gripper_closed", 0.7929).value)
+        self.gripper_effort = float(self.declare_parameter("gripper_effort", 0.0).value)  # N, 0 = bridge default
+        prefix = self.declare_parameter("joint_prefix", "ur5e").value
+        poses_file = self.declare_parameter("poses_file", os.path.join(
+            get_package_share_directory("steve_hardware_bringup"), "config", "arm_poses.yaml")).value
+
+        with open(poses_file) as f:
+            named = yaml.safe_load(f)
+        self.poses = {p: {prefix + j: float(q) for j, q in named[p].items()} for p in POSE_BUTTONS}
+
+        self.client = ActionClient(self, FollowJointTrajectory, action)
+        self.gripper = ActionClient(self, GripperCommand, gripper_action)
+        self.g_prev = "init"          # gripper command asked for by the last /joy
+        self.g_active = None          # "close" | "open" while a gripper goal runs
+        self.g_handle = None
+        self.g_cancel_pending = False
+        self.em = EmStopMonitor(self)
+        self.q = {}
+        self.create_subscription(JointState, "/joint_states", self._js_cb, 20)
+        self.create_subscription(Joy, "/joy", self._joy_cb, 10)
+        self.create_timer(0.05, self._watchdog)
+
+        self.pad = Pad()
+        self.prev_request = "init"    # pose asked for by the last /joy ("init": none seen yet)
+        self.active = None            # pose being moved to
+        self.goal_handle = None
+        self.cancel_pending = False
+        self.t_first_try = None       # monotonic time of the first goal of this press
+        self._retry_timer = None
+        self.get_logger().info(
+            "joystick arm poses ready: hold LB + Y -> explore, LB + B -> parked "
+            "(release = stop; not while RB is held; no collision checking); "
+            "gripper: hold LB + RT -> close, LB + LT -> open")
+
+    # ── inputs ────────────────────────────────────────────────────────────────
+    def _js_cb(self, msg):
+        self.q.update(zip(msg.name, msg.position))
+
+    def _request(self):
+        """Pose the pad asks for right now, or None."""
+        if not self.pad.held("LB") or self.pad.held("RB"):
+            return None
+        asked = [p for p, btn in POSE_BUTTONS.items() if self.pad.held(btn)]
+        return asked[0] if len(asked) == 1 else None
+
+    def _grip_request(self):
+        """"close" | "open" | None — LB + exactly one trigger."""
+        if not self.pad.held("LB"):
+            return None
+        asked = [c for c, t in GRIP_TRIGGERS.items() if self.pad.trigger(t)]
+        return asked[0] if len(asked) == 1 else None
+
+    def _joy_cb(self, joy):
+        now = time.monotonic()
+        self.pad.update(joy)
+        if self.pad.fresh_needed:            # (re)connected: the combination must be pressed fresh
+            self.pad.fresh_needed = False
+            self.prev_request = self.g_prev = "init"
+        req = self._request()
+        self._grip_joy(self._grip_request())
+        prev, self.prev_request = self.prev_request, req
+
+        if self.active is not None:
+            if req != self.active:
+                self._cancel("buttons released / changed" if req is None else f"pose changed to {req}")
+            return
+        if req is not None and prev is None:          # fresh press (not held over from start)
+            self.t_first_try = now
+            self._start(req)
+
+    def _watchdog(self):
+        if self.g_active is not None:
+            if self.pad.age() > self.joy_stale_timeout:
+                self._grip_cancel("no /joy (wireless dropout?)")
+            else:
+                red, why = self.em.status()
+                if red:
+                    self._grip_cancel(f"safety stop: {why}")
+        if self.active is None:
+            return
+        if self.pad.age() > self.joy_stale_timeout:
+            self._cancel("no /joy (wireless dropout?)")
+            return
+        red, why = self.em.status()
+        if red:
+            self._cancel(f"safety stop: {why}")
+
+    # ── gripper ───────────────────────────────────────────────────────────────
+    def _grip_joy(self, req):
+        prev, self.g_prev = self.g_prev, req
+        if self.g_active is not None:
+            if req != self.g_active:
+                self._grip_cancel("trigger released" if req is None else f"now {req}")
+            return
+        if req is not None and prev is None:          # fresh press
+            self._grip_start(req)
+
+    def _grip_start(self, cmd):
+        red, why = self.em.status()
+        if red:
+            self.get_logger().warn(f"gripper {cmd}: not moving, safety stop active ({why})")
+            return
+        if not self.gripper.server_is_ready():
+            self.get_logger().warn(f"gripper {cmd}: no GripperCommand server (gripper bridge running?)")
+            return
+        goal = GripperCommand.Goal()
+        goal.command.position = self.gripper_closed if cmd == "close" else self.gripper_open
+        goal.command.max_effort = self.gripper_effort
+        self.g_active, self.g_handle, self.g_cancel_pending = cmd, None, False
+        self.get_logger().info(f"gripper {cmd} (hold LB + {GRIP_TRIGGERS[cmd]})")
+        self.gripper.send_goal_async(goal).add_done_callback(self._grip_response)
+
+    def _grip_response(self, future):
+        handle = future.result()
+        if handle is None or not handle.accepted:
+            self.get_logger().warn(f"gripper {self.g_active}: goal rejected")
+            self.g_active = None
+            return
+        self.g_handle = handle
+        if self.g_cancel_pending:
+            handle.cancel_goal_async()
+        handle.get_result_async().add_done_callback(self._grip_result)
+
+    def _grip_result(self, future):
+        res = future.result()
+        cmd = self.g_active
+        if res.status == GoalStatus.STATUS_SUCCEEDED:
+            r = res.result
+            self.get_logger().info(f"gripper {cmd}: at {r.position:.3f}" + (" (object held)" if r.stalled else ""))
+        elif res.status == GoalStatus.STATUS_CANCELED:
+            self.get_logger().info(f"gripper {cmd}: stopped (released)")
+        else:
+            self.get_logger().warn(f"gripper {cmd}: ended with status {res.status}")
+        self.g_active, self.g_handle = None, None
+
+    def _grip_cancel(self, why):
+        if self.g_cancel_pending:
+            return
+        self.get_logger().info(f"gripper {self.g_active}: stopping ({why})")
+        self.g_cancel_pending = True
+        if self.g_handle is not None:
+            self.g_handle.cancel_goal_async()
+
+    # ── motion ────────────────────────────────────────────────────────────────
+    def _start(self, pose):
+        red, why = self.em.status()
+        if red:
+            self.get_logger().warn(f"{pose}: not moving, safety stop active ({why})")
+            return
+        target = self.poses[pose]
+        if not all(j in self.q for j in target):
+            self.get_logger().warn(f"{pose}: no /joint_states for the arm joints (arm driver running?)")
+            return
+        dq = max(abs(target[j] - self.q[j]) for j in target)
+        if dq < self.done_tol:
+            self.get_logger().info(f"already at {pose}")
+            return
+        if not self.client.server_is_ready():
+            self.get_logger().warn(f"{pose}: trajectory controller not available "
+                                   "(arm driver down, or another node uses velocity control)")
+            return
+        T = max(self.min_duration, dq / max(1e-3, self.vel))
+        goal = FollowJointTrajectory.Goal()
+        goal.trajectory.joint_names = list(target)
+        pt = JointTrajectoryPoint(positions=[float(target[j]) for j in target])
+        pt.time_from_start.sec, pt.time_from_start.nanosec = int(T), int((T % 1) * 1e9)
+        goal.trajectory.points = [pt]
+        self.active, self.goal_handle, self.cancel_pending = pose, None, False
+        self.get_logger().info(f"-> {pose}: largest joint change {dq:.2f} rad in {T:.1f} s "
+                               "(hold LB + button; no collision check)")
+        self.client.send_goal_async(goal).add_done_callback(self._goal_response)
+
+    def _goal_response(self, future):
+        handle = future.result()
+        if handle is None or not handle.accepted:
+            pose = self.active
+            self.active = None
+            if (not self.cancel_pending and self.prev_request == pose and self.t_first_try is not None
+                    and time.monotonic() - self.t_first_try < self.retry_window):
+                # the trajectory controller may be coming back from joy_jog's velocity control: try again
+                self._retry_timer = self.create_timer(0.25, lambda p=pose: self._retry(p))
+                return
+            self.get_logger().warn(f"{pose}: goal rejected (controller inactive / UR program not playing?)")
+            return
+        self.goal_handle = handle
+        if self.cancel_pending:
+            handle.cancel_goal_async()
+        handle.get_result_async().add_done_callback(self._result)
+
+    def _retry(self, pose):
+        if self._retry_timer is not None:
+            self._retry_timer.cancel()
+            self.destroy_timer(self._retry_timer)
+            self._retry_timer = None
+        if self.active is None and self.prev_request == pose:   # still held
+            self._start(pose)
+
+    def _result(self, future):
+        res = future.result()
+        pose = self.active
+        if res.status == GoalStatus.STATUS_SUCCEEDED:
+            self.get_logger().info(f"reached {pose}")
+        elif res.status == GoalStatus.STATUS_CANCELED:
+            self.get_logger().info(f"{pose}: stopped (released)")
+        else:
+            self.get_logger().warn(f"{pose}: motion ended with status {res.status}, "
+                                   f"error {res.result.error_code} {res.result.error_string}")
+        self.active, self.goal_handle = None, None
+
+    def _cancel(self, why):
+        if self.cancel_pending:
+            return
+        self.get_logger().info(f"{self.active}: stopping ({why})")
+        self.cancel_pending = True
+        if self.goal_handle is not None:
+            self.goal_handle.cancel_goal_async()
+
+
+def main(argv=None):
+    rclpy.init(args=argv)
+    node = JoyArm()
+    try:
+        rclpy.spin(node)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        if node.goal_handle is not None:
+            node.goal_handle.cancel_goal_async()
+        if node.g_handle is not None:
+            node.g_handle.cancel_goal_async()
+        node.destroy_node()
+        if rclpy.ok():
+            rclpy.shutdown()
+
+
+if __name__ == "__main__":
+    main()

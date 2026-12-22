@@ -81,6 +81,7 @@ def launch_setup(context, *args, **kwargs):
             "safety_pos_margin:=", safety_pos_margin, " ",
             "safety_k_position:=", safety_k_position, " ",
             "name:=", ur_type, " ",
+            "ur_type:=", ur_type, " ",
             "script_filename:=", script_filename, " ",
             "input_recipe_filename:=", input_recipe_filename, " ",
             "output_recipe_filename:=", output_recipe_filename, " ",
@@ -211,7 +212,8 @@ def launch_setup(context, *args, **kwargs):
         "speed_scaling_state_broadcaster",
         "force_torque_sensor_broadcaster",
     ]
-    controller_spawner_inactive_names = ["forward_position_controller"]
+    # forward_velocity_controller: joystick arm control (joy_jog), fed through arm_velocity_watchdog
+    controller_spawner_inactive_names = ["forward_position_controller", "forward_velocity_controller"]
 
     controller_spawners = [controller_spawner(name) for name in controller_spawner_names] + [
         controller_spawner(name, active=False) for name in controller_spawner_inactive_names
@@ -357,7 +359,7 @@ def generate_launch_description():
     declared_arguments.append(
         DeclareLaunchArgument(
             "controller_spawner_timeout",
-            default_value="10",
+            default_value="60",
             description="Timeout used when spawning controllers.",
         )
     )

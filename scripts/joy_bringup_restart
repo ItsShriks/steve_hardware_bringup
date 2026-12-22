@@ -1,0 +1,167 @@
+#!/usr/bin/env python3
+"""
+Restart the hardware bringup from the joystick: hold Back + Start for 3 s.
+
+Runs OUTSIDE the bringup (its own screen session `joywatch`, started by hardware_bringup.launch.py
+when the joystick is enabled), so it still works when the bringup is stuck or dead. It reads the
+joystick device directly (/dev/input/js0, no ROS); joy_node can read the same device at the same time.
+
+Restart = Ctrl-C to the `bringup` screen session (clean shutdown: the wheels stop, the UR control
+script stops and the arm holds), wait up to --stop_timeout s, close the session if still there,
+then run the autostart script again (~/ROS_AUTOSTART.sh, which starts the `bringup` session).
+
+Safety rules:
+  * the combination must be pressed fresh (held while the pad connects does not count) and held
+    for --hold s without RB (drive deadman) or LB (arm deadman);
+  * once per press (release before the next one) and not again within --cooldown s.
+
+    joy_bringup_restart [--dev /dev/input/js0] [--hold 3] [--start_cmd "bash ~/ROS_AUTOSTART.sh"]
+                        [--dry_run]
+Log: ~/ros_logs/joy_bringup_restart.log (screen -r joywatch to watch it live).
+"""
+
+import argparse
+import errno
+import fcntl
+import os
+import select
+import struct
+import subprocess
+import sys
+import time
+
+JS_EVENT = struct.Struct("IhBB")          # time [ms], value, type, number
+JS_EVENT_BUTTON, JS_EVENT_AXIS, JS_EVENT_INIT = 0x01, 0x02, 0x80
+JSIOCGAXES, JSIOCGBUTTONS = 0x80016A11, 0x80016A12
+
+# Logitech F710: D = DirectInput (6 axes), X = XInput (8 axes)
+BUTTONS = {
+    "D": {"LB": 4, "RB": 5, "BACK": 8, "START": 9},
+    "X": {"LB": 4, "RB": 5, "BACK": 6, "START": 7},
+}
+
+
+def log(msg):
+    print(time.strftime("%Y-%m-%d %H:%M:%S ") + msg, flush=True)
+
+
+def screen_running(name):
+    out = subprocess.run(["screen", "-list"], capture_output=True, text=True).stdout
+    return any(line.split()[0].split(".", 1)[-1] == name
+               for line in out.splitlines() if line.startswith("\t") and line.split())
+
+
+def restart(args):
+    log("RESTARTING the bringup (Back + Start held)")
+    if args.dry_run:
+        log("--dry_run: not restarting")
+        return
+    if screen_running(args.session):
+        subprocess.run(["screen", "-S", args.session, "-X", "stuff", "\003"])   # Ctrl-C to ros2 launch
+        t_end = time.monotonic() + args.stop_timeout
+        while screen_running(args.session) and time.monotonic() < t_end:
+            time.sleep(0.5)
+        if screen_running(args.session):
+            log(f"bringup did not stop within {args.stop_timeout:.0f} s: closing the session")
+            subprocess.run(["screen", "-S", args.session, "-X", "quit"])
+            time.sleep(2.0)
+        else:
+            log("bringup stopped")
+    time.sleep(args.settle)   # let the drivers release CAN / serial / UR ports
+    log(f"starting: {args.start_cmd}")
+    subprocess.Popen(args.start_cmd, shell=True, start_new_session=True,
+                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def watch(fd, args, state):
+    """Read events until the device goes away. state persists the cooldown across reconnects."""
+    buf = bytearray(1)
+    fcntl.ioctl(fd, JSIOCGAXES, buf)
+    layout = "X" if buf[0] == 8 else "D"
+    b = BUTTONS[layout]
+    log(f"joystick open ({buf[0]} axes: {layout} mode): hold Back + Start {args.hold:.0f} s to restart")
+    pressed = {}
+    combo_since = None     # monotonic time the combination became held by a real press
+    need_release = True    # whatever is held when the pad connects does not count
+    got_state = False      # the driver sends the initial state (JS_EVENT_INIT) right after open
+    while True:
+        r, _, _ = select.select([fd], [], [], 0.1)
+        if r:
+            data = os.read(fd, JS_EVENT.size * 32)
+            if not data:
+                return
+            got_state = True
+            for i in range(0, len(data) - JS_EVENT.size + 1, JS_EVENT.size):
+                _, value, typ, num = JS_EVENT.unpack_from(data, i)
+                if typ & JS_EVENT_BUTTON:
+                    pressed[num] = bool(value)
+                    if typ & JS_EVENT_INIT:
+                        continue
+        if not got_state:
+            continue
+        combo = pressed.get(b["BACK"]) and pressed.get(b["START"])
+        deadman = pressed.get(b["RB"]) or pressed.get(b["LB"])
+        now = time.monotonic()
+        if not combo:
+            need_release, combo_since = False, None
+            continue
+        if need_release:
+            continue
+        if deadman:
+            if combo_since is not None:
+                log("Back + Start with a deadman (LB / RB) held: ignored")
+            combo_since, need_release = None, True
+            continue
+        if combo_since is None:
+            combo_since = now
+            log(f"Back + Start held: restart in {args.hold:.0f} s unless released")
+        elif now - combo_since >= args.hold:
+            need_release, combo_since = True, None
+            if now - state["last_restart"] < args.cooldown:
+                log(f"restart ignored: last one {now - state['last_restart']:.0f} s ago "
+                    f"(cooldown {args.cooldown:.0f} s)")
+                continue
+            state["last_restart"] = now
+            restart(args)
+
+
+def main():
+    p = argparse.ArgumentParser(description="Restart the hardware bringup with Back + Start on the joystick")
+    p.add_argument("--dev", default="/dev/input/js0")
+    p.add_argument("--hold", type=float, default=3.0, help="seconds Back + Start must be held")
+    p.add_argument("--cooldown", type=float, default=30.0, help="seconds between two restarts")
+    p.add_argument("--session", default="bringup", help="screen session of the bringup")
+    p.add_argument("--stop_timeout", type=float, default=20.0)
+    p.add_argument("--settle", type=float, default=3.0, help="seconds between stop and start")
+    p.add_argument("--start_cmd", default=f"bash {os.path.expanduser('~/ROS_AUTOSTART.sh')}")
+    p.add_argument("--dry_run", action="store_true", help="log only, do not restart")
+    args = p.parse_args()
+
+    state = {"last_restart": -1e9}
+    waiting_logged = False
+    while True:
+        try:
+            fd = os.open(args.dev, os.O_RDONLY | os.O_NONBLOCK)
+        except OSError as e:
+            if not waiting_logged:
+                log(f"waiting for {args.dev} ({e.strerror})")
+                waiting_logged = True
+            time.sleep(1.0)
+            continue
+        waiting_logged = False
+        try:
+            watch(fd, args, state)
+        except OSError as e:
+            if e.errno not in (errno.ENODEV, errno.EIO):
+                log(f"read error: {e}")
+        finally:
+            os.close(fd)
+        log("joystick gone (receiver unplugged / re-enumerated?): waiting for it")
+        time.sleep(1.0)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except KeyboardInterrupt:
+        sys.exit(0)

@@ -6,7 +6,12 @@
     wheel_lever_arm: 0.045
     zero_vel_threshold: 0.001
     request_status_divider: 10
-    heartbeat_divider: 5
+    # PC heartbeat to the drives every heartbeat_divider cycles; the drives' watchdog (armed after homing) trips after
+    # 4 of them and puts the drive into NMT "stopped" (no more PDOs until the bringup re-initialises it). 5 = 200 ms:
+    # any hiccup of this non-RT PC (bringup start, hand driver start, a WBC on the robot) silenced 1-8 drives for good
+    # (2026-11-05, 0.3-1.4 s after homing, 7 times). 20 = heartbeat every 200 ms, drive timeout 800 ms; motion still
+    # stops in software after cmd_timeout / trajectory_timeout when commands stop
+    heartbeat_divider: 20
     small_vel_threshold: 0.02
     steer_hysteresis: 30
     steer_hysteresis_dynamic: 5
@@ -18,14 +23,24 @@
     broadcast_tf: true
     can_iface: can0
     motor_timeout: 0.2
-    cmd_timeout: 0.2
-    trajectory_timeout: 0.1
+    # cmd_vel / drive-command gap after which the base stops [s]. 0.1 s stopped the wheels ~3x per second
+    # while driving (stop-and-go, 2026-12-16: commands up to 0.5 s late, only while driving). The base
+    # controller now really zeroes its command on a cmd_vel timeout (it kept the last one before).
+    cmd_timeout: 0.3
+    trajectory_timeout: 0.25
     home_vel: -1.0
     drive_low_pass: 0.5
     auto_home: true
     motor_group_id: 30
     steer_reset_button: 1
     measure_torque: false
+    # drives latched (e.g. "drive error under voltage") with NO EM / scanner stop reported: reactivate them
+    # after this long, if the EM state is clear and the base was commanded zero velocity for as long; at most
+    # failure_recover_max times per failure_recover_window, then they stay off (2026-12-16: a motor-power dip
+    # without an EM stop left the base dead until the bringup was restarted)
+    failure_recover_delay: 2.0
+    failure_recover_max: 3
+    failure_recover_window: 60.0
 
     drive0:
       can_id: 2
