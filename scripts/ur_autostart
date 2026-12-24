@@ -10,7 +10,8 @@ ur_autostart — keeps the UR5e ready for ROS commands (started by hardware_brin
     else PLAY on the External Control program.
   * activates the trajectory controller (scaled_joint_trajectory_controller) each time the
     program (re)starts — the driver's controller_stopper leaves it inactive otherwise —
-    unless another arm command controller (forward_*) is active on purpose.
+    unless another arm command controller (forward_*) is active on purpose. One that its spawner left
+    unconfigured (load timeout, 2026-12-24) is configured first; done only once it is reported active.
 
 It never sends a motion command (releasing the brakes makes the joints click and may move them ~1 mm).
 
@@ -21,7 +22,7 @@ import socket
 import time
 
 import rclpy
-from controller_manager_msgs.srv import ListControllers, SwitchController
+from controller_manager_msgs.srv import ConfigureController, ListControllers, SwitchController
 from std_srvs.srv import Trigger
 from rclpy.node import Node
 from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
@@ -61,6 +62,8 @@ class UrAutostart(Node):
         self.list_cli = self.create_client(ListControllers, "/controller_manager/list_controllers")
         self.switch_cli = self.create_client(SwitchController,
                                              "/controller_manager/switch_controller")
+        self.configure_cli = self.create_client(ConfigureController,
+                                                "/controller_manager/configure_controller")
         self.resend_cli = self.create_client(Trigger, "/io_and_status_controller/resend_robot_program")
         self.create_timer(1.0, self._tick)
         self.get_logger().info(f"UR at {self.robot_ip}: auto start={self.auto_play} "
@@ -171,6 +174,7 @@ class UrAutostart(Node):
             self.get_logger().warn(f"list_controllers failed: {e}")
             return
         if states.get(self.controller) == "active":
+            self.get_logger().info(f"'{self.controller}' active")
             self.need_activation = False
             return
         others = [n for n in ARM_COMMAND_CONTROLLERS
@@ -182,15 +186,26 @@ class UrAutostart(Node):
         if self.controller not in states:
             self._once(f"controller '{self.controller}' not loaded")
             return
+        if states[self.controller] == "unconfigured":
+            self._once(f"'{self.controller}' was left unconfigured (spawner timeout?): configuring it")
+            self.pending = self.configure_cli.call_async(ConfigureController.Request(name=self.controller))
+            self.pending.add_done_callback(self._on_configure)
+            return
         req = SwitchController.Request(activate_controllers=[self.controller], strictness=1)
         self.pending = self.switch_cli.call_async(req)
         self.pending.add_done_callback(self._on_switch)
 
+    def _on_configure(self, fut):
+        self.pending = None  # the next tick activates it, or tries again
+        if fut.exception() is not None or not fut.result().ok:
+            self.get_logger().warn(f"configure '{self.controller}': FAILED, trying again")
+
     def _on_switch(self, fut):
         self.pending = None
-        ok = fut.result() is not None and fut.result().ok
-        self.get_logger().info(f"activate '{self.controller}': {'ok' if ok else 'FAILED'}")
-        self.need_activation = not ok
+        # "ok" is not enough: strictness 1 also answers ok when nothing was activated -> need_activation stays until
+        # the next tick's list says active
+        if fut.exception() is not None or not fut.result().ok:
+            self.get_logger().warn(f"activate '{self.controller}': FAILED, trying again")
 
 
 def main():
