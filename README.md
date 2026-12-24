@@ -49,6 +49,8 @@ tail -f /home/neobotix/ros_logs/bringup.log
 
 **Changed on 2026-12-16** — the pad now moves the arm and the gripper too, not only the base.
 LB is the arm button: never hold LB unless you mean to move the arm.
+**Since 2026-12-24** Start + a colour button can also start grasp runs that move the robot **on its own**
+(only while the laptop program runs and its grasp buttons are switched on, see below).
 
 Works with the X/D switch on the back in either position (X = XInput, D = DirectInput); the nodes
 detect the layout. Every motion needs a button held the whole time: let go and it stops (except the
@@ -68,9 +70,25 @@ bringup drives only the base (RB) and has no Back + Start restart; holding LB th
 | **LB + RT** | gripper **close** (until it holds an object or is closed) | `steve_manipulation joy_arm` |
 | **LB + LT** | gripper **open** | `steve_manipulation joy_arm` |
 | **Back + Start** for 3 s | restart the bringup | `scripts/joy_bringup_restart` |
-| **Start** + **B / Y / A / X** together for 1 s | grasp static ball / rolling ball / object (none set yet), table probe; the robot then moves **on its own** (no hold-to-move), **Back**, **LB** or **RB** stops it | `steve_wbc web_gui --joy` on the laptop, only while that runs |
-| **Start + left / right stick pressed in** for 1 s | switch those grasp buttons **on / off** (off stops the run) | same program |
 | X (D mode) / A (X mode), base standing still | re-home the wheel steering: hold it alone for 2 s | Neobotix drivers |
+
+**Grasp buttons** (`steve_wbc web_gui --joy` on the laptop, the lid may be closed). Hold both together for
+1 s, in any order:
+
+| Hold | Does |
+|---|---|
+| **Start + left stick pressed in** | grasp buttons **on** (they are off after the program starts) |
+| **Start + right stick pressed in** | grasp buttons **off**, stops a run started from the joystick |
+| **Start + X** (blue) | table probe: needed before the first grasp and after every bringup restart |
+| **Start + B** (red) | grasp the static ball |
+| **Start + Y** (yellow) | grasp the rolling ball |
+| **Start + A** (green) | grasp a taught object: empty for now, refused |
+| **Back** | stop any run |
+| **LB** or **RB** | stop a run started from the joystick |
+
+**A run moves the robot on its own: letting go does not stop it. Stay at the EM stop.** Every start, stop and refusal
+is spoken by the laptop. Without a run RB and LB work as in the table above, grasp buttons on or off. Start it with
+`NO_BROWSER=1 ./scripts/steve_gui.sh --joy` in the laptop's workspace; details in the `steve_wbc` README.
 
 - **Gripper from the sticks** (LB, LB + RB), in the robot's frame (forward = the NEOBOTIX side):
 
@@ -93,8 +111,8 @@ bringup drives only the base (RB) and has no Back + Start restart; holding LB th
   goes back to the trajectory controller. EM / scanner stop, no `/joy` for 0.3 s, a receiver reconnect
   or stale `/joint_states` / `/odom` also stop it, and LB must be pressed again. The arm is switched to
   velocity control (`arm_velocity_watchdog`) only when the sticks first move. `joy_wbc` refuses while
-  a WBC run commands the arm (another publisher on `/arm_velocity_cmd`, or
-  `forward_velocity_controller` already active). While LB is held `neo_teleop2` publishes nothing
+  a WBC run commands the arm (another publisher on `/arm_velocity_cmd`). An arm that an ended run left in
+  velocity mode (`forward_velocity_controller` active, nobody commanding it) is taken over at the next LB press. While LB is held `neo_teleop2` publishes nothing
   (`inhibit_button: 4`), so `/cmd_vel` has a single source. Off with `joy_wbc:=false`.
   Log lines: `[joy_wbc]` in the bringup screen.
 - **Arm poses**: the arm moves only while both buttons stay held, and only after the combination
