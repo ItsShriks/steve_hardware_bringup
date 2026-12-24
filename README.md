@@ -51,7 +51,8 @@ tail -f /home/neobotix/ros_logs/bringup.log
 LB is the arm button: never hold LB unless you mean to move the arm.
 
 Works with the X/D switch on the back in either position (X = XInput, D = DirectInput); the nodes
-detect the layout. Every motion needs a button held the whole time: let go and it stops.
+detect the layout. Every motion needs a button held the whole time: let go and it stops (except the
+Start + colour button grasp runs and the wheel re-homing).
 
 All of this is the `test` profile (this branch). The LB rows also need `steve_wbc` and
 `steve_manipulation`; without them the bringup skips those nodes with a warning. The `dev` profile's
@@ -67,7 +68,8 @@ bringup drives only the base (RB) and has no Back + Start restart; holding LB th
 | **LB + RT** | gripper **close** (until it holds an object or is closed) | `steve_manipulation joy_arm` |
 | **LB + LT** | gripper **open** | `steve_manipulation joy_arm` |
 | **Back + Start** for 3 s | restart the bringup | `scripts/joy_bringup_restart` |
-| X (D mode) / A (X mode), base standing still | re-home the wheel steering | Neobotix drivers |
+| **Start**, then **B / A / Y / X** for 1 s | grasp static ball / rolling ball / box, table probe; the robot then moves **on its own** (no hold-to-move), **Back**, **LB** or **RB** stops it | `steve_wbc web_gui --joy` on the laptop, only while that runs |
+| X (D mode) / A (X mode), base standing still | re-home the wheel steering (ignored while Start is held) | Neobotix drivers |
 
 - **Gripper from the sticks** (LB, LB + RB), in the robot's frame (forward = the NEOBOTIX side):
 
